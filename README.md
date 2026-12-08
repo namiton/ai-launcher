@@ -1,5 +1,9 @@
 # AI Launcher
 
+日本語 | [English](README.en.md)
+
+![AI Launcher の画面](docs/images/screenshot-ja.png)
+
 ローカルに入れた AI ツール（LLM サーバー、TTS、音楽生成、画像生成、デスクトップアプリなど）を、ジャンル別に並べてボタン 1 つで起動するランチャー。
 
 - Python の標準ライブラリだけで動く。追加のインストールは要らない
@@ -24,7 +28,9 @@ py -3 -I launcher.py serve --open
 
 ### デスクトップアプリ（Windows）
 
-専用のウィンドウで開く exe も作れる。初回は `.venv-build` を作り、pywebview と PyInstaller を入れる。
+[Releases](https://github.com/namiton/ai-launcher/releases) から `AI.Launcher.exe` をダウンロードして起動すると、専用のウィンドウで開く。
+
+自分で exe を作る時は次を実行する。初回は `.venv-build` を作り、pywebview と PyInstaller を入れる。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
