@@ -1,0 +1,233 @@
+[
+  {
+    "file": "static/icons/cat-3d.svg",
+    "ref": "iconify:lucide:box",
+    "name": "Lucide / box",
+    "page": "https://icon-sets.iconify.design/lucide/box/",
+    "source_url": "https://api.iconify.design/lucide/box.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/cat-image.svg",
+    "ref": "iconify:lucide:image",
+    "name": "Lucide / image",
+    "page": "https://icon-sets.iconify.design/lucide/image/",
+    "source_url": "https://api.iconify.design/lucide/image.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/cat-music.svg",
+    "ref": "iconify:lucide:music",
+    "name": "Lucide / music",
+    "page": "https://icon-sets.iconify.design/lucide/music/",
+    "source_url": "https://api.iconify.design/lucide/music.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/cat-other.svg",
+    "ref": "iconify:lucide:shapes",
+    "name": "Lucide / shapes",
+    "page": "https://icon-sets.iconify.design/lucide/shapes/",
+    "source_url": "https://api.iconify.design/lucide/shapes.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/cat-text.svg",
+    "ref": "iconify:lucide:message-square-text",
+    "name": "Lucide / message-square-text",
+    "page": "https://icon-sets.iconify.design/lucide/message-square-text/",
+    "source_url": "https://api.iconify.design/lucide/message-square-text.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/cat-video.svg",
+    "ref": "iconify:lucide:clapperboard",
+    "name": "Lucide / clapperboard",
+    "page": "https://icon-sets.iconify.design/lucide/clapperboard/",
+    "source_url": "https://api.iconify.design/lucide/clapperboard.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/cat-voice.svg",
+    "ref": "iconify:lucide:audio-lines",
+    "name": "Lucide / audio-lines",
+    "page": "https://icon-sets.iconify.design/lucide/audio-lines/",
+    "source_url": "https://api.iconify.design/lucide/audio-lines.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/folder.svg",
+    "ref": "iconify:lucide:folder",
+    "name": "Lucide / folder",
+    "page": "https://icon-sets.iconify.design/lucide/folder/",
+    "source_url": "https://api.iconify.design/lucide/folder.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/log.svg",
+    "ref": "iconify:lucide:file-text",
+    "name": "Lucide / file-text",
+    "page": "https://icon-sets.iconify.design/lucide/file-text/",
+    "source_url": "https://api.iconify.design/lucide/file-text.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/menu-check.svg",
+    "ref": "iconify:lucide:check",
+    "name": "Lucide / check",
+    "page": "https://icon-sets.iconify.design/lucide/check/",
+    "source_url": "https://api.iconify.design/lucide/check.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-27"
+  },
+  {
+    "file": "static/icons/more.svg",
+    "ref": "iconify:lucide:ellipsis",
+    "name": "Lucide / ellipsis",
+    "page": "https://icon-sets.iconify.design/lucide/ellipsis/",
+    "source_url": "https://api.iconify.design/lucide/ellipsis.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/nav-all.svg",
+    "ref": "iconify:lucide:layout-list",
+    "name": "Lucide / layout-list",
+    "page": "https://icon-sets.iconify.design/lucide/layout-list/",
+    "source_url": "https://api.iconify.design/lucide/layout-list.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/nav-running.svg",
+    "ref": "iconify:lucide:activity",
+    "name": "Lucide / activity",
+    "page": "https://icon-sets.iconify.design/lucide/activity/",
+    "source_url": "https://api.iconify.design/lucide/activity.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/nav-settings.svg",
+    "ref": "iconify:lucide:settings",
+    "name": "Lucide / settings",
+    "page": "https://icon-sets.iconify.design/lucide/settings/",
+    "source_url": "https://api.iconify.design/lucide/settings.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/open.svg",
+    "ref": "iconify:lucide:external-link",
+    "name": "Lucide / external-link",
+    "page": "https://icon-sets.iconify.design/lucide/external-link/",
+    "source_url": "https://api.iconify.design/lucide/external-link.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/preset-menu.svg",
+    "ref": "iconify:lucide:chevron-down",
+    "name": "Lucide / chevron-down",
+    "page": "https://icon-sets.iconify.design/lucide/chevron-down/",
+    "source_url": "https://api.iconify.design/lucide/chevron-down.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-27"
+  },
+  {
+    "file": "static/icons/refresh.svg",
+    "ref": "iconify:lucide:refresh-cw",
+    "name": "Lucide / refresh-cw",
+    "page": "https://icon-sets.iconify.design/lucide/refresh-cw/",
+    "source_url": "https://api.iconify.design/lucide/refresh-cw.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/search.svg",
+    "ref": "iconify:lucide:search",
+    "name": "Lucide / search",
+    "page": "https://icon-sets.iconify.design/lucide/search/",
+    "source_url": "https://api.iconify.design/lucide/search.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/start.svg",
+    "ref": "iconify:lucide:play",
+    "name": "Lucide / play",
+    "page": "https://icon-sets.iconify.design/lucide/play/",
+    "source_url": "https://api.iconify.design/lucide/play.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/stop.svg",
+    "ref": "iconify:lucide:square",
+    "name": "Lucide / square",
+    "page": "https://icon-sets.iconify.design/lucide/square/",
+    "source_url": "https://api.iconify.design/lucide/square.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  },
+  {
+    "file": "static/icons/terminal.svg",
+    "ref": "iconify:lucide:terminal",
+    "name": "Lucide / terminal",
+    "page": "https://icon-sets.iconify.design/lucide/terminal/",
+    "source_url": "https://api.iconify.design/lucide/terminal.svg",
+    "license": "ISC",
+    "license_url": "https://github.com/lucide-icons/lucide/blob/main/LICENSE",
+    "attribution": "license-notice",
+    "installed": "2026-11-26"
+  }
+]

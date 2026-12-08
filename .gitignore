@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+/_ToDelete/
+/.venv-build/
+/build/
+/dist/
+*.spec
+*.log
+.env
+.env.*

@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Launcher</title>
+<link rel="icon" href="favicon.png">
+<script>
+  // Apply the cached theme and language before first paint.
+  try {
+    const t = localStorage.getItem("theme") || "system";
+    const dark = t === "dark" || (t === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    const l = localStorage.getItem("lang");
+    if (l) document.documentElement.lang = l;
+  } catch {}
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside class="panel side">
+  <h1 class="brand">AI Launcher</h1>
+  <nav class="nav" id="nav"></nav>
+  <div class="side-bottom">
+    <div class="nav" id="nav-bottom"></div>
+    <div class="gpu" id="gpu" hidden>
+      <div class="gpu-name" id="gpu-name"></div>
+      <div class="gpu-track"><div class="gpu-fill" id="gpu-fill"></div></div>
+      <div class="gpu-label mono" id="gpu-label"></div>
+    </div>
+  </div>
+</aside>
+
+<section class="panel content">
+  <div class="toolbar">
+    <h2 class="view-title" id="view-title"></h2>
+    <button class="icon-btn" id="refresh"></button>
+    <label class="search" id="search-box">
+      <span class="search-icon" id="search-icon"></span>
+      <input type="search" id="search" autocomplete="off">
+    </label>
+    <button class="btn" id="add"></button>
+  </div>
+  <div class="table" id="table">
+    <div class="thead" id="thead"></div>
+    <div class="tbody" id="tbody"></div>
+  </div>
+  <div class="settings" id="settings" hidden></div>
+</section>
+
+<div class="menu" id="menu" role="menu" hidden></div>
+
+<dialog id="log-dialog">
+  <div class="dialog-head">
+    <h2 id="log-title"></h2>
+    <button class="btn" id="log-close"></button>
+  </div>
+  <pre class="log mono" id="log-body"></pre>
+</dialog>
+
+<dialog id="vram-dialog">
+  <h2 id="vram-title"></h2>
+  <p id="vram-text"></p>
+  <ul id="vram-running" class="plain"></ul>
+  <div class="dialog-actions">
+    <button class="btn" id="vram-cancel"></button>
+    <button class="btn" id="vram-anyway"></button>
+    <button class="btn primary" id="vram-stop"></button>
+  </div>
+</dialog>
+
+<dialog id="edit-dialog">
+  <form id="edit-form" method="dialog" novalidate>
+    <h2 id="edit-title"></h2>
+    <div class="form" id="edit-fields"></div>
+    <p class="err" id="edit-error" hidden></p>
+    <div class="dialog-actions">
+      <button class="btn" type="button" id="edit-cancel"></button>
+      <button class="btn primary" type="submit" id="edit-save"></button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="cmd-dialog" class="wide">
+  <h2 id="cmd-title"></h2>
+  <textarea class="field mono cmd-text" id="cmd-text" spellcheck="false" autocomplete="off"></textarea>
+  <div class="dialog-actions">
+    <button class="btn" type="button" id="cmd-cancel"></button>
+    <button class="btn primary" type="button" id="cmd-ok"></button>
+  </div>
+</dialog>
+
+<dialog id="remove-dialog">
+  <h2 id="remove-title"></h2>
+  <p id="remove-text"></p>
+  <p class="err" id="remove-error" hidden></p>
+  <div class="dialog-actions">
+    <button class="btn" id="remove-cancel"></button>
+    <button class="btn primary" id="remove-ok"></button>
+  </div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
