@@ -3,6 +3,7 @@ __pycache__/
 /_ToDelete/
 /ToDelete/
 /.ai-launcher-update.lock
+/.ai-launcher-update/
 /.venv-build/
 /build/
 /dist/

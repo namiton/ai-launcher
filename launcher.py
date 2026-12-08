@@ -6,6 +6,8 @@ Standard library only. Run `py -3 -I launcher.py serve --open` (Windows) or
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import hmac
 import io
 import json
@@ -13,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -29,13 +32,15 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
-from functools import wraps
+from functools import lru_cache, wraps
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 from typing import Final, ParamSpec, TypeVar
 
 if os.name == "nt":
+    from ctypes import wintypes
+
     import msvcrt
 else:
     import fcntl
@@ -74,6 +79,7 @@ UPDATE_MAX_BYTES: Final = 50 * 1024 * 1024
 UPDATE_MAX_EXPANDED_BYTES: Final = 200 * 1024 * 1024
 UPDATE_MAX_MEMBERS: Final = 10_000
 UPDATE_LOCK_NAME: Final = ".ai-launcher-update.lock"
+UPDATE_TRANSACTION_NAME: Final = ".ai-launcher-update"
 UPDATE_REQUIRED_FILES: Final = ("VERSION", "launcher.py", "static/index.html", "static/app.js")
 
 DEFAULT_CATEGORIES = [
@@ -145,9 +151,11 @@ MSG = {
         "update_version_mismatch": "配布物の VERSION が確認済みのリリースと一致しません",
         "update_dirty_checkout": "追跡中のファイルに変更があります。変更を保存してから更新してください",
         "update_external_git_dir": "インストール先の外に Git の管理領域があるため、ここからは更新できません",
-        "update_rollback_failed": "更新の復元に失敗しました。バックアップ: {backup} （{error}）",
         "bad_release": "GitHub のリリース情報またはコミットを確認できません",
         "cannot_stop": "ツールを停止できません: {err}",
+        "process_identity_unavailable": "起動したプロセスの開始時刻を確認できません",
+        "update_recovery_failed": "中断した更新を処理できません。作業記録: {path}（{error}）",
+        "update_recovered": "中断した更新を復元しました。ランチャーを再起動します",
         "cli_add": "ツールを登録（JSON ファイル、- で標準入力）",
         "cli_remove": "登録を外す（removed/ へ移す）",
         "cli_list": "登録済みのツール",
@@ -212,9 +220,11 @@ MSG = {
         "update_version_mismatch": "The package VERSION does not match the checked release",
         "update_dirty_checkout": "Tracked files have changes. Save them before updating.",
         "update_external_git_dir": "This checkout keeps its Git metadata outside the installation.",
-        "update_rollback_failed": "Could not roll back the update. Backup: {backup} ({error})",
         "bad_release": "Could not verify the GitHub release information or commit",
         "cannot_stop": "Could not stop the tool: {err}",
+        "process_identity_unavailable": "Could not identify when the tool process started",
+        "update_recovery_failed": "Could not recover the interrupted update. Transaction: {path} ({error})",
+        "update_recovered": "The interrupted update was rolled back. Restarting the launcher.",
         "cli_add": "Register a tool (JSON file, - for stdin)",
         "cli_remove": "Unregister a tool (moves it to removed/)",
         "cli_list": "List registered tools",
@@ -277,7 +287,6 @@ _storage_thread_lock = threading.RLock()
 _storage_thread = threading.local()
 _Parameters = ParamSpec("_Parameters")
 _Result = TypeVar("_Result")
-_procs: dict[str, subprocess.Popen] = {}
 _errors: dict[str, tuple[str, dict]] = {}
 _update_cache: dict = {}
 
@@ -337,7 +346,7 @@ def _replace_file(source: Path, destination: Path) -> None:
             time.sleep(0.05)
 
 
-def _write_json(path: Path, data: dict, *, trailing_newline: bool = False) -> None:
+def _write_json(path: Path, data: dict, *, trailing_newline: bool = False, durable: bool = False) -> None:
     """Publish a complete JSON document without truncating the previous file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(data, ensure_ascii=False, indent=2)
@@ -350,6 +359,9 @@ def _write_json(path: Path, data: dict, *, trailing_newline: bool = False) -> No
         delete=False,
     ) as temporary:
         temporary.write(text + ("\n" if trailing_newline else ""))
+        if durable:
+            temporary.flush()
+            os.fsync(temporary.fileno())
 
     _replace_file(Path(temporary.name), path)
 
@@ -611,24 +623,125 @@ def save_state(state: dict) -> None:
 
 # ---------- processes ----------
 
-def pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if IS_WINDOWS:
-        import ctypes
-        k32 = ctypes.windll.kernel32
-        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return False
-        code = ctypes.c_ulong()
-        ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
-        k32.CloseHandle(h)
-        return bool(ok) and code.value == 259  # STILL_ACTIVE
+@lru_cache(maxsize=1)
+def _windows_kernel() -> ctypes.WinDLL:
+    """Bind process APIs with pointer-sized Windows handles."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    filetime_pointer = ctypes.POINTER(wintypes.FILETIME)
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE, *(filetime_pointer,) * 4)
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    return kernel
+
+
+@contextmanager
+def _windows_process(pid: int) -> Iterator[int | None]:
+    """Hold the process object so its PID stays reserved while it is checked and stopped."""
+    query_and_synchronize = 0x00101000  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    kernel = _windows_kernel()
+    handle = kernel.OpenProcess(query_and_synchronize, False, pid)
     try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+        yield handle
+    finally:
+        if handle:
+            kernel.CloseHandle(handle)
+
+
+def _windows_process_started(handle: int | None) -> str | None:
+    """Read the creation FILETIME of a live Windows process."""
+    kernel = _windows_kernel()
+    if not handle or kernel.WaitForSingleObject(handle, 0) != 0x102:  # WAIT_TIMEOUT
+        return None
+
+    created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+    if not kernel.GetProcessTimes(
+        handle,
+        ctypes.byref(created),
+        ctypes.byref(exited),
+        ctypes.byref(kernel_time),
+        ctypes.byref(user_time),
+    ):
+        return None
+    return f"windows:{created.dwHighDateTime}:{created.dwLowDateTime}"
+
+
+@lru_cache(maxsize=1)
+def _linux_boot_id() -> str:
+    """Scope Linux's boot-relative start ticks to a single boot."""
+    return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+
+
+def _linux_process_started(pid: int) -> str | None:
+    """Read stat field 22 after the parenthesized command name."""
+    try:
+        process_stat = Path(f"/proc/{pid}/stat").read_bytes()
+        fields = process_stat.rsplit(b")", 1)[1].split()
+        boot_id = _linux_boot_id()
+        if boot_id and fields[0] not in (b"Z", b"X", b"x") and fields[19].isdigit():
+            return f"linux:{boot_id}:{fields[19].decode('ascii')}"
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+class _DarwinProcessInfo(ctypes.Structure):
+    """Expose the status and creation time from Darwin's proc_bsdinfo."""
+
+    # Preserve the ABI layout of the unused proc_bsdinfo fields as well.
+    _fields_ = (
+        ("flags", ctypes.c_uint32),
+        ("status", ctypes.c_uint32),
+        ("identity_fields", ctypes.c_uint32 * 10),
+        ("names", ctypes.c_char * 48),
+        ("group_fields", ctypes.c_uint32 * 6),
+        ("start_seconds", ctypes.c_uint64),
+        ("start_microseconds", ctypes.c_uint64),
+    )
+
+
+@lru_cache(maxsize=1)
+def _darwin_pid_info() -> Callable[..., int]:
+    """Bind the macOS libproc interface for resolving process creation times."""
+    pid_info = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+    pid_info.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+    pid_info.restype = ctypes.c_int
+    return pid_info
+
+
+def _posix_process_started(pid: int) -> str | None:
+    """Read a start timestamp without adopting a process on unsupported platforms."""
+    if sys.platform.startswith("linux"):
+        return _linux_process_started(pid)
+    if sys.platform == "darwin":
+        info = _DarwinProcessInfo()
+        size = ctypes.sizeof(info)
+        if _darwin_pid_info()(pid, 3, 0, ctypes.byref(info), size) == size and info.status != 5 and info.start_seconds:
+            # PROC_PIDTBSDINFO is flavor 3 and SZOMB is status 5.
+            return f"darwin:{info.start_seconds}:{info.start_microseconds}"
+    return None
+
+
+def _process_started(pid: int) -> str | None:
+    """Read the launch identity of a process that is still alive."""
+    if IS_WINDOWS:
+        with _windows_process(pid) as handle:
+            return _windows_process_started(handle)
+    return _posix_process_started(pid)
+
+
+def _stored_process(state: dict, app_id: str) -> tuple[int, str] | None:
+    """Read a complete identity; legacy entries containing only a PID cannot be verified."""
+    record = state.get(app_id)
+    if isinstance(record, dict):
+        pid, started = record.get("pid"), record.get("started")
+        if type(pid) is int and 0 < pid < 2 ** 32 and isinstance(started, str) and started:
+            return pid, started
+    return None
 
 
 def _connect(host_port: tuple[str, int]) -> bool:
@@ -655,14 +768,12 @@ def port_open(port: int) -> bool:
 
 def tracked_pid(app_id: str) -> int | None:
     """Use the shared record so a stop in another launcher takes effect here."""
-    pid = load_state().get(app_id)
-    if type(pid) is not int or pid <= 0:
-        return None
-
-    process = _procs.get(app_id)
-    if process is not None and process.pid == pid:
-        return (pid if process.poll() is None else None)
-    return (pid if pid_alive(pid) else None)
+    identity = _stored_process(load_state(), app_id)
+    if identity:
+        pid, started = identity
+        if _process_started(pid) == started:
+            return pid
+    return None
 
 
 def app_status(app: dict, listening_ports: set[int] | None = None) -> dict:
@@ -959,14 +1070,22 @@ def start_app(app: dict, preset: str | None = None, model: str | None = None) ->
             raise ValueError(t("cannot_start", err=error)) from error
 
     state = load_state()
-    state[app_id] = proc.pid
+    started = _process_started(proc.pid)
+    if started is None:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            _errors[app_id] = ("exited", {"code": exit_code})
+            raise ValueError(t("exited", code=exit_code))
+        proc.terminate()
+        raise ValueError(t("process_identity_unavailable"))
+
+    state[app_id] = {"pid": proc.pid, "started": started}
     try:
         save_state(state)
     except OSError:
         if proc.poll() is None:
             proc.terminate()
         raise
-    _procs[app_id] = proc
     _save_selection(app_id, preset or "", model or "", started=True)
 
     if kind == "server":
@@ -990,13 +1109,12 @@ def _watch_server(app: dict, proc: subprocess.Popen) -> None:
         time.sleep(1)
 
 
-@_storage_write
-def stop_app(app: dict) -> dict:
-    app_id = app["id"]
-    pid = tracked_pid(app_id)
-    if not pid:
-        return {"ok": False, "error": t("not_ours")}
-    if IS_WINDOWS:
+def _stop_windows_process(pid: int, started: str) -> bool:
+    """Keep the verified Windows process handle open for the whole tree stop."""
+    with _windows_process(pid) as handle:
+        if _windows_process_started(handle) != started:
+            return False
+
         result = subprocess.run(
             ["taskkill", "/PID", str(pid), "/T", "/F"],
             capture_output=True,
@@ -1004,20 +1122,63 @@ def stop_app(app: dict) -> dict:
             errors="replace",
             creationflags=NO_WINDOW,
         )
-        if result.returncode and pid_alive(pid):
+        if result.returncode and _windows_process_started(handle) == started:
             raise ValueError(t("cannot_stop", err=result.stderr.strip()))
-    else:
-        import signal
-        try:
-            if os.getpgid(pid) == pid:
-                os.killpg(pid, signal.SIGTERM)
+    return True
+
+
+def _stop_posix_process(pid: int, started: str) -> bool:
+    """Stop a verified group or process, using a pidfd where the kernel supports it."""
+    if _posix_process_started(pid) != started:
+        return False
+
+    try:
+        is_group_leader = os.getpgid(pid) == pid
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            try:
+                handle = os.pidfd_open(pid)
+            except OSError as error:
+                if error.errno != errno.ENOSYS:
+                    raise
             else:
-                os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    _procs.pop(app_id, None)
-    _errors.pop(app_id, None)
+                try:
+                    if _posix_process_started(pid) != started:
+                        return False
+                    # Linux 6.9 added delivery to the process group through the PID handle.
+                    group_flag = (1 << 2 if is_group_leader else 0)
+                    signal.pidfd_send_signal(handle, signal.SIGTERM, None, group_flag)
+                    return True
+                except OSError as error:
+                    if not is_group_leader or error.errno != errno.EINVAL:
+                        raise
+                finally:
+                    os.close(handle)
+
+        # Older kernels and macOS require a PID-based signal. Check again immediately before it.
+        if _posix_process_started(pid) != started:
+            return False
+        if is_group_leader:
+            os.killpg(pid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@_storage_write
+def stop_app(app: dict) -> dict:
+    app_id = app["id"]
     state = load_state()
+    identity = _stored_process(state, app_id)
+    if not identity:
+        return {"ok": False, "error": t("not_ours")}
+
+    stop_process = (_stop_windows_process if IS_WINDOWS else _stop_posix_process)
+    if not stop_process(*identity):
+        return {"ok": False, "error": t("not_ours")}
+
+    _errors.pop(app_id, None)
     state.pop(app_id, None)
     save_state(state)
     return {"ok": True}
@@ -1353,7 +1514,7 @@ def _backup_install() -> Path:
     if backup_root == APP_DIR.resolve():
         raise UpdateError(t("bad_archive"))
 
-    ignored_names = {".git", "__pycache__", "_todelete", "todelete", UPDATE_LOCK_NAME}
+    ignored_names = {".git", "__pycache__", "_todelete", "todelete", UPDATE_LOCK_NAME, UPDATE_TRANSACTION_NAME}
 
     def sources_to_skip(directory: str, names: list[str]) -> list[str]:
         return [
@@ -1423,7 +1584,7 @@ def _archive_path(root: Path, components: list[str]) -> Path:
     ):
         raise UpdateError(t("bad_archive"))
 
-    if components[0].casefold() in ("todelete", "_todelete", UPDATE_LOCK_NAME):
+    if components[0].casefold() in ("todelete", "_todelete", UPDATE_LOCK_NAME, UPDATE_TRANSACTION_NAME):
         raise UpdateError(t("bad_archive"))
 
     relative = Path(*components)
@@ -1499,53 +1660,164 @@ def _stage_update_archive(data: bytes, root: Path, staging: Path, version: str) 
     if (staging / "VERSION").read_text(encoding="utf-8").strip() != version:
         raise UpdateError(t("update_version_mismatch"))
 
-    # Publish the version marker last, after all of its files have been installed.
-    return sorted(paths, key=lambda path: path.as_posix() == "VERSION")
+    # Leave the old recovery code in place until the rest of the release has been published.
+    final_files = ("desktop.py", "launcher.py", "VERSION")
+    return [path for path in paths if path.as_posix() not in final_files] + [
+        Path(name) for name in final_files if Path(name) in paths
+    ]
+
+
+def _transaction_path(transaction: Path, relative: Path) -> Path:
+    """Reject redirected paths inside the active update transaction."""
+    path = transaction / relative
+    if path.resolve() != path or path.is_symlink():
+        raise UpdateError(t("bad_archive"))
+    return path
+
+
+def _archive_update_transaction(root: Path, transaction: Path) -> None:
+    """Move completed or unused update files to a unique review location."""
+    review = _transaction_path(root, Path("ToDelete"))
+    review.mkdir(exist_ok=True)
+    destination = Path(tempfile.mkdtemp(prefix="update-", dir=review))
+    _replace_file(transaction, destination / "transaction")
+
+
+def _rollback_update_files(root: Path, transaction: Path, entries: list) -> None:
+    """Undo published files, leaving the originals available for repeated recovery."""
+    if not entries or len(entries) > UPDATE_MAX_MEMBERS:
+        raise UpdateError(t("bad_archive"))
+
+    files: dict[str, tuple[Path, bool]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise UpdateError(t("bad_archive"))
+        relative = _archive_path(root, entry["path"].split("/"))
+        key = relative.as_posix().casefold()
+        had_original = entry.get("had_original")
+        if key in files or type(had_original) is not bool:
+            raise UpdateError(t("bad_archive"))
+        files[key] = (relative, had_original)
+
+    for relative, had_original in reversed(files.values()):
+        incoming = _transaction_path(transaction, Path("incoming") / relative)
+        original = _transaction_path(transaction, Path("original") / relative)
+        if had_original != original.is_file() or (incoming.exists() and not incoming.is_file()):
+            raise UpdateError(t("bad_archive"))
+        if incoming.is_file():
+            continue
+
+        target = root / relative
+        if had_original:
+            # Keep the original snapshot intact until every replacement has been restored.
+            temporary = _transaction_path(transaction, Path("restore") / relative)
+            temporary.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original, temporary)
+            _replace_file(temporary, target)
+        elif target.is_file():
+            # Moving it back also records that this new file was already removed.
+            incoming.parent.mkdir(parents=True, exist_ok=True)
+            _replace_file(target, incoming)
+
+
+def _recover_zip_update(root: Path) -> bool:
+    """Under the install lock, recover an unfinished ZIP update before serving the app."""
+    active = root / UPDATE_TRANSACTION_NAME
+    try:
+        transaction = _transaction_path(root, Path(UPDATE_TRANSACTION_NAME))
+        if not transaction.exists():
+            return False
+        if not transaction.is_dir():
+            raise UpdateError(t("bad_archive"))
+
+        journal_path = _transaction_path(transaction, Path("journal.json"))
+        restored = False
+        if journal_path.exists():
+            journal = json.loads(journal_path.read_text(encoding="utf-8"))
+            if not isinstance(journal, dict) or journal.get("format") != 1 or not isinstance(journal.get("files"), list):
+                raise UpdateError(t("bad_archive"))
+            if journal.get("phase") == "applying":
+                _rollback_update_files(root, transaction, journal["files"])
+                restored = True
+            elif journal.get("phase") != "complete":
+                raise UpdateError(t("bad_archive"))
+
+        # With no journal, staging or backup was interrupted before any install file changed.
+        _archive_update_transaction(root, transaction)
+        return restored
+    except (OSError, ValueError, RuntimeError, UpdateError) as error:
+        raise UpdateError(t("update_recovery_failed", path=active, error=error)) from error
+
+
+def recover_update_on_start() -> None:
+    """Recover a previous update and reload the source files in a fresh process."""
+    if FROZEN:
+        return
+
+    root = APP_DIR.resolve()
+    active = root / UPDATE_TRANSACTION_NAME
+    if not active.exists() and not active.is_symlink():
+        return
+
+    try:
+        with _file_lock(root / UPDATE_LOCK_NAME):
+            restored = _recover_zip_update(root)
+    except (OSError, UpdateError) as error:
+        raise SystemExit(str(error)) from error
+
+    if restored:
+        # The imported launcher module might be from the discarded release.
+        print(t("update_recovered"), file=sys.stderr, flush=True)
+        arguments = [sys.executable, *sys.orig_argv[1:]]
+        if IS_WINDOWS:
+            # Windows exec does not preserve redirected standard streams.
+            raise SystemExit(subprocess.call(arguments))
+        os.execv(sys.executable, arguments)
 
 
 def _apply_zip_update(repo: str, commit: str, version: str) -> Path:
-    """Apply an already checked archive and roll back completed file replacements on failure."""
+    """Prepare a recoverable update transaction before touching the live install."""
     root = APP_DIR.resolve()
-    review = root / "ToDelete"
-    if review.resolve() != review:
-        raise UpdateError(t("bad_archive"))
-
+    transaction = _transaction_path(root, Path(UPDATE_TRANSACTION_NAME))
     data = _github(f"https://api.github.com/repos/{repo}/zipball/{commit}", UPDATE_MAX_BYTES)
-    review.mkdir(exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix="update-", dir=review))
-    files = _stage_update_archive(data, root, staging, version)
-    backup = _backup_install()
-    applied: list[Path] = []
+    _transaction_path(root, Path("ToDelete")).mkdir(exist_ok=True)
+    transaction.mkdir()
+    incoming = transaction / "incoming"
+    original = transaction / "original"
+    journal_path = transaction / "journal.json"
     try:
+        files = _stage_update_archive(data, root, incoming, version)
+        backup = _backup_install()
+        entries: list[dict] = []
+        for relative in files:
+            target = root / relative
+            had_original = target.is_file()
+            if had_original:
+                snapshot = original / relative
+                snapshot.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, snapshot)
+            entries.append({"path": relative.as_posix(), "had_original": had_original})
+
+        journal = {"format": 1, "phase": "applying", "files": entries}
+        _write_json(journal_path, journal, durable=True)
         for relative in files:
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            _replace_file(staging / relative, target)
-            applied.append(relative)
-    except OSError:
-        recovery_errors: list[str] = []
-        for relative in reversed(applied):
-            original = backup / relative
-            staged = staging / relative
-            target = root / relative
-            try:
-                if original.is_file():
-                    shutil.copy2(original, staged)
-                    _replace_file(staged, target)
-                else:
-                    _replace_file(target, staged)
-            except OSError as error:
-                recovery_errors.append(str(error))
-        if recovery_errors:
-            raise UpdateError(t("update_rollback_failed", backup=backup, error=recovery_errors[0]))
+            _replace_file(incoming / relative, target)
+        journal["phase"] = "complete"
+        _write_json(journal_path, journal, durable=True)
+    except (OSError, ValueError, UpdateError):
+        _recover_zip_update(root)
         raise
 
+    _recover_zip_update(root)
     return backup
 
 
 def apply_update(expected: dict) -> dict:
     """Apply only the release and commit the user checked in the settings page."""
     with _file_lock(APP_DIR / UPDATE_LOCK_NAME):
+        _recover_zip_update(APP_DIR.resolve())
         info = check_update(force=True)
         if info.get("error"):
             raise UpdateError(info["error"])
@@ -1974,6 +2246,7 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
+    recover_update_on_start()
     p = argparse.ArgumentParser(prog="launcher.py", description=f"AI Launcher {read_version()}")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help=t("cli_serve"))

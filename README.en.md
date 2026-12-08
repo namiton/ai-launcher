@@ -37,6 +37,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 The output is `dist\AI Launcher.exe`. Closing the window stops the launcher, but tools you started keep running and are picked up again the next time you open it.
+To manage tools already running from an older launcher, close them from the tools themselves, then start them again with this launcher.
 
 ## Usage
 
@@ -72,6 +73,7 @@ Open **Settings** at the bottom left.
 - Updates: set the source to `namiton/ai-launcher` and the launcher checks for new releases. Press **Update** to install one.
   - Source installations apply the commit for the release shown in Settings. Check again if the update source, tag, or commit has changed.
   - Git installations need their Git metadata inside the install folder and a clean set of tracked files. ZIP installations validate the extracted files before applying them. A copy of the previous installation is saved in `backups/` in the launcher data folder.
+  - If the launcher is stopped while applying a ZIP update, the next launch restores the previous files before opening. The launcher moves update working files to `ToDelete/` in the install folder once the transaction is resolved.
 
 ## Where data is stored
 

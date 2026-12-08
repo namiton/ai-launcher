@@ -5,6 +5,7 @@ import importlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -183,12 +184,49 @@ class LauncherSecurityTests(unittest.TestCase):
 
     def test_tracking_uses_shared_state_after_another_server_stops_a_tool(self) -> None:
         """Do not reuse a process handle after another server clears the record."""
-        process = types.SimpleNamespace(pid=12345, poll=lambda: None)
-        with patch.dict(launcher._procs, {"sample": process}):
-            launcher.save_state({"sample": process.pid})
-            self.assertEqual(launcher.tracked_pid("sample"), process.pid)
+        with patch.object(launcher, "_process_started", return_value="sample-timestamp"):
+            launcher.save_state({"sample": {"pid": 12345, "started": "sample-timestamp"}})
+            self.assertEqual(launcher.tracked_pid("sample"), 12345)
             launcher.save_state({})
             self.assertIsNone(launcher.tracked_pid("sample"))
+
+    def test_stop_only_uses_a_verified_process_identity(self) -> None:
+        """Keep a real unrelated process alive until its recorded identity matches."""
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+            start_new_session=not launcher.IS_WINDOWS,
+            creationflags=launcher.NO_WINDOW,
+        ) as process:
+            try:
+                started = launcher._process_started(process.pid)
+                self.assertIsNotNone(started)
+                app = {"id": "sample", "kind": "app", "cwd": str(self.installation), "command": [sys.executable]}
+                with patch.object(launcher.subprocess, "Popen", return_value=process):
+                    self.assertTrue(launcher.start_app(app)["ok"])
+                self.assertEqual(launcher.load_state(), {"sample": {"pid": process.pid, "started": started}})
+                for record in (process.pid, {"pid": process.pid, "started": "different-process"}):
+                    launcher.save_state({"sample": record})
+                    self.assertIsNone(launcher.tracked_pid("sample"))
+                    self.assertFalse(launcher.stop_app(app)["ok"])
+                    self.assertIsNone(process.poll())
+
+                launcher.save_state({"sample": {"pid": process.pid, "started": started}})
+                self.assertEqual(launcher.tracked_pid("sample"), process.pid)
+                self.assertTrue(launcher.stop_app(app)["ok"])
+                process.wait(timeout=5)
+                self.assertEqual(launcher.load_state(), {})
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+
+    def test_linux_start_time_uses_boot_id_and_the_last_name_delimiter(self) -> None:
+        """Include the boot identity and read the right field for any command name."""
+        process_stat = b"123 (tool ) with spaces) R " + b"0 " * 18 + b"123456 0"
+        with (
+            patch.object(Path, "read_bytes", return_value=process_stat),
+            patch.object(launcher, "_linux_boot_id", return_value="sample-boot"),
+        ):
+            self.assertEqual(launcher._linux_process_started(123), "linux:sample-boot:123456")
 
     def test_update_rechecks_the_release_commit(self) -> None:
         """Require a new confirmation when the release or its tag changes."""
@@ -258,3 +296,85 @@ class LauncherSecurityTests(unittest.TestCase):
             self.assertEqual((backup / "launcher.py").read_bytes(), b"old\n")
             github.assert_called_with(f"https://api.github.com/repos/owner/project/zipball/{commit}",
                                       launcher.UPDATE_MAX_BYTES)
+
+    def test_zip_recovers_at_startup_after_abrupt_exit_during_update_and_recovery(self) -> None:
+        """Kill the updating and recovering workers between real file replacements."""
+        source = Path(launcher.__file__).resolve()
+        installed_launcher = self.installation / "launcher.py"
+        shutil.copy2(source, installed_launcher)
+        updated_launcher = source.read_bytes() + b"\n# New release fixture\n"
+        archive = self.registry.parent / "release.zip"
+        archive.write_bytes(release_archive({
+            "launcher.py": updated_launcher,
+            "static/index.html": b"new",
+            "static/app.js": b"new",
+            "VERSION": b"2.0.0\n",
+        }))
+        environment = {**os.environ, "AI_LAUNCHER_HOME": str(self.registry)}
+        worker = """
+import os
+import sys
+from pathlib import Path
+import launcher
+
+launcher.APP_DIR = Path(sys.argv[1])
+launcher.VERSION_FILE = launcher.APP_DIR / "VERSION"
+archive = Path(sys.argv[2])
+step = sys.argv[3]
+replace_file = launcher._replace_file
+
+def interrupt(source, destination):
+    replace_file(source, destination)
+    if destination == launcher.APP_DIR / "launcher.py":
+        os._exit(73 if step == "update" else 74)
+
+launcher._replace_file = interrupt
+with launcher._file_lock(launcher.APP_DIR / launcher.UPDATE_LOCK_NAME):
+    if step == "update":
+        launcher._github = lambda *args: archive.read_bytes()
+        launcher._apply_zip_update("owner/project", "a" * 40, "2.0.0")
+    else:
+        launcher._recover_zip_update(launcher.APP_DIR)
+"""
+        command = [sys.executable, "-B", "-c", worker, str(self.installation), str(archive)]
+        for step, exit_code in (("update", 73), ("recover", 74)):
+            result = subprocess.run(
+                [*command, step], cwd=source.parent, env=environment, capture_output=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, exit_code, result.stderr)
+            self.assertTrue((self.installation / launcher.UPDATE_TRANSACTION_NAME / "journal.json").is_file())
+            self.assertTrue((self.installation / "static" / "app.js").is_file())
+
+        result = subprocess.run(
+            [sys.executable, "-B", "-I", str(installed_launcher), "list", "--json"],
+            cwd=self.installation,
+            env=environment,
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [])
+        self.assertEqual(installed_launcher.read_bytes(), source.read_bytes())
+        self.assertEqual(launcher.read_version(), "1.0.0")
+        self.assertFalse((self.installation / "static" / "app.js").exists())
+        self.assertFalse((self.installation / launcher.UPDATE_TRANSACTION_NAME).exists())
+        self.assertEqual(len(list((self.installation / "ToDelete").glob("update-*/transaction/journal.json"))), 1)
+
+    def test_zip_keeps_a_committed_update_if_only_archiving_was_interrupted(self) -> None:
+        """Keep all published files when the durable commit marker is already present."""
+        archive = release_archive({
+            "launcher.py": b"new\n",
+            "static/index.html": b"new",
+            "static/app.js": b"new",
+            "VERSION": b"2.0.0\n",
+        })
+        with (
+            patch.object(launcher, "_github", return_value=archive),
+            patch.object(launcher, "_archive_update_transaction", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            launcher._apply_zip_update("owner/project", "a" * 40, "2.0.0")
+        self.assertFalse(launcher._recover_zip_update(self.installation))
+        self.assertEqual(launcher.read_version(), "2.0.0")
+        self.assertEqual((self.installation / "static" / "app.js").read_bytes(), b"new")
+        self.assertFalse((self.installation / launcher.UPDATE_TRANSACTION_NAME).exists())

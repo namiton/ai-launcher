@@ -50,6 +50,7 @@ class Api:
 
 def main() -> None:
     """Open the desktop window against the launcher server it owns."""
+    launcher.recover_update_on_start()
     minimized = "--minimized" in sys.argv[1:]
     settings = launcher.load_settings()
     is_dark = settings["theme"] == "dark" or (settings["theme"] == "system" and _system_dark())
