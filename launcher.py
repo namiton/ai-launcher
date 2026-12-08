@@ -1,19 +1,23 @@
 """AI Launcher — start local AI tools from one page.
 
-Standard library only. Run `py -3 -I launcher.py serve` (Windows) or
-`python3 -I launcher.py serve`, then open http://127.0.0.1:47800.
+Standard library only. Run `py -3 -I launcher.py serve --open` (Windows) or
+`python3 -I launcher.py serve --open` to open an authenticated browser tab.
 """
 from __future__ import annotations
 
 import argparse
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -21,11 +25,20 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import zipfile
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
+from functools import wraps
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import Final, ParamSpec, TypeVar
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 FROZEN = bool(getattr(sys, "frozen", False))
 # In a PyInstaller build the bundled files live in a temporary folder (_MEIPASS).
@@ -46,6 +59,8 @@ CATEGORIES_FILE = HOME / "categories.json"
 SETTINGS_FILE = HOME / "settings.json"
 INFO_FILE = HOME / "launcher.json"
 DEFAULT_PORT = 47800
+MAX_REQUEST_BODY_BYTES: Final = 64 * 1024
+REQUEST_TIMEOUT_SECONDS: Final = 10
 IS_WINDOWS = os.name == "nt"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
 
@@ -55,7 +70,11 @@ REPO_RE = re.compile(r"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$")
 LANGS = ("ja", "en")
 THEMES = ("system", "light", "dark")
 DEFAULT_SETTINGS = {"language": "system", "theme": "system", "update_repo": "", "update_auto_check": True}
-UPDATE_MAX_BYTES = 50 * 1024 * 1024
+UPDATE_MAX_BYTES: Final = 50 * 1024 * 1024
+UPDATE_MAX_EXPANDED_BYTES: Final = 200 * 1024 * 1024
+UPDATE_MAX_MEMBERS: Final = 10_000
+UPDATE_LOCK_NAME: Final = ".ai-launcher-update.lock"
+UPDATE_REQUIRED_FILES: Final = ("VERSION", "launcher.py", "static/index.html", "static/app.js")
 
 DEFAULT_CATEGORIES = [
     {"id": "text", "name": {"ja": "文章", "en": "Text"}},
@@ -115,6 +134,20 @@ MSG = {
         # CLI
         "cli_serve": "ランチャーの画面を起動",
         "cli_open": "起動後にブラウザーで開く",
+        "private_url": "この起動中だけ有効な URL（共有しないでください）: {url}",
+        "bad_content_length": "リクエスト本文の長さが不正です",
+        "request_too_large": "リクエスト本文が大きすぎます",
+        "request_incomplete": "リクエスト本文が途中で終わりました",
+        "request_timeout": "リクエスト本文の受信がタイムアウトしました",
+        "request_object_expected": "リクエスト本文は JSON オブジェクトで指定してください",
+        "no_free_port": "AI Launcher 用の空きポートがありません",
+        "update_changed": "更新元またはリリースが変わりました。もう一度確認してください",
+        "update_version_mismatch": "配布物の VERSION が確認済みのリリースと一致しません",
+        "update_dirty_checkout": "追跡中のファイルに変更があります。変更を保存してから更新してください",
+        "update_external_git_dir": "インストール先の外に Git の管理領域があるため、ここからは更新できません",
+        "update_rollback_failed": "更新の復元に失敗しました。バックアップ: {backup} （{error}）",
+        "bad_release": "GitHub のリリース情報またはコミットを確認できません",
+        "cannot_stop": "ツールを停止できません: {err}",
         "cli_add": "ツールを登録（JSON ファイル、- で標準入力）",
         "cli_remove": "登録を外す（removed/ へ移す）",
         "cli_list": "登録済みのツール",
@@ -168,6 +201,20 @@ MSG = {
         "running_cannot_remove": "Cannot remove while running",
         "cli_serve": "Start the launcher UI",
         "cli_open": "Open in the browser after starting",
+        "private_url": "Private URL for this run only (do not share): {url}",
+        "bad_content_length": "Invalid request body length",
+        "request_too_large": "Request body is too large",
+        "request_incomplete": "Request body is incomplete",
+        "request_timeout": "Timed out while reading the request body",
+        "request_object_expected": "Request body must be a JSON object",
+        "no_free_port": "No free port for AI Launcher",
+        "update_changed": "The update source or release changed. Check for updates again.",
+        "update_version_mismatch": "The package VERSION does not match the checked release",
+        "update_dirty_checkout": "Tracked files have changes. Save them before updating.",
+        "update_external_git_dir": "This checkout keeps its Git metadata outside the installation.",
+        "update_rollback_failed": "Could not roll back the update. Backup: {backup} ({error})",
+        "bad_release": "Could not verify the GitHub release information or commit",
+        "cannot_stop": "Could not stop the tool: {err}",
         "cli_add": "Register a tool (JSON file, - for stdin)",
         "cli_remove": "Unregister a tool (moves it to removed/)",
         "cli_list": "List registered tools",
@@ -226,14 +273,86 @@ def t(msg_id: str, /, **kw) -> str:
     return table.get(msg_id, MSG["en"].get(msg_id, msg_id)).format(**kw)
 
 
-_lock = threading.Lock()
-_lock_sel = threading.Lock()
+_storage_thread_lock = threading.RLock()
+_storage_thread = threading.local()
+_Parameters = ParamSpec("_Parameters")
+_Result = TypeVar("_Result")
 _procs: dict[str, subprocess.Popen] = {}
 _errors: dict[str, tuple[str, dict]] = {}
 _update_cache: dict = {}
 
 
 # ---------- storage ----------
+
+@contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    """Hold an OS lock on a stable file shared by cooperating processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock_file:
+        if IS_WINDOWS:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+
+        # Closing the handle releases the lock, including on process exit.
+        yield
+
+
+@contextmanager
+def _storage_lock() -> Iterator[None]:
+    """Serialize complete storage transactions across threads and processes."""
+    with _storage_thread_lock:
+        if getattr(_storage_thread, "locked", False):
+            yield
+            return
+
+        with _file_lock(HOME / ".storage.lock"):
+            _storage_thread.locked = True
+            try:
+                yield
+            finally:
+                _storage_thread.locked = False
+
+
+def _storage_write(operation: Callable[_Parameters, _Result]) -> Callable[_Parameters, _Result]:
+    """Keep a read-modify-write operation inside one storage transaction."""
+    @wraps(operation)
+    def run(*args: _Parameters.args, **kwargs: _Parameters.kwargs) -> _Result:
+        with _storage_lock():
+            return operation(*args, **kwargs)
+
+    return run
+
+
+def _replace_file(source: Path, destination: Path) -> None:
+    """Replace a file atomically, allowing Windows readers time to close it."""
+    for attempt in range(5):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as error:
+            if attempt == 4 or getattr(error, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(0.05)
+
+
+def _write_json(path: Path, data: dict, *, trailing_newline: bool = False) -> None:
+    """Publish a complete JSON document without truncating the previous file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}-",
+        suffix=".tmp",
+        delete=False,
+    ) as temporary:
+        temporary.write(text + ("\n" if trailing_newline else ""))
+
+    _replace_file(Path(temporary.name), path)
+
 
 def ensure_home() -> None:
     for d in (APPS_DIR, LOGS_DIR):
@@ -259,6 +378,7 @@ def load_settings() -> dict:
     return out
 
 
+@_storage_write
 def save_settings(patch: dict) -> dict:
     s = load_settings()
     for key, value in patch.items():
@@ -277,8 +397,7 @@ def save_settings(patch: dict) -> dict:
             if value != s["update_repo"]:
                 _update_cache.clear()
         s[key] = value
-    HOME.mkdir(parents=True, exist_ok=True)
-    SETTINGS_FILE.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json(SETTINGS_FILE, s)
     return s
 
 
@@ -401,10 +520,7 @@ def read_entry(app_id: str) -> dict:
 
 def _write_entry(entry: dict) -> None:
     ensure_home()
-    dest = entry_path(entry["id"])
-    tmp = dest.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, dest)
+    _write_json(entry_path(entry["id"]), entry, trailing_newline=True)
 
 
 def _new_id(entry: dict) -> str:
@@ -438,6 +554,7 @@ def _clean_entry(entry: dict) -> dict:
     return out
 
 
+@_storage_write
 def create_entry(entry: dict) -> dict:
     entry = _clean_entry(entry)
     ensure_home()
@@ -452,6 +569,7 @@ def create_entry(entry: dict) -> dict:
     return entry
 
 
+@_storage_write
 def update_entry(app_id: str, patch: dict) -> dict:
     current = read_entry(app_id)
     entry = _clean_entry({**current, **patch, "id": app_id})
@@ -465,6 +583,7 @@ def update_entry(app_id: str, patch: dict) -> dict:
     return entry
 
 
+@_storage_write
 def remove_entry(app_id: str) -> Path:
     src = entry_path(app_id)
     if not src.exists():
@@ -480,14 +599,14 @@ def remove_entry(app_id: str) -> Path:
 
 def load_state() -> dict:
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+    return (state if isinstance(state, dict) else {})
 
 
 def save_state(state: dict) -> None:
-    ensure_home()
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    _write_json(STATE_FILE, state)
 
 
 # ---------- processes ----------
@@ -535,11 +654,15 @@ def port_open(port: int) -> bool:
 
 
 def tracked_pid(app_id: str) -> int | None:
-    p = _procs.get(app_id)
-    if p is not None:
-        return p.pid if p.poll() is None else None
+    """Use the shared record so a stop in another launcher takes effect here."""
     pid = load_state().get(app_id)
-    return pid if isinstance(pid, int) and pid_alive(pid) else None
+    if type(pid) is not int or pid <= 0:
+        return None
+
+    process = _procs.get(app_id)
+    if process is not None and process.pid == pid:
+        return (pid if process.poll() is None else None)
+    return (pid if pid_alive(pid) else None)
 
 
 def app_status(app: dict, listening_ports: set[int] | None = None) -> dict:
@@ -704,16 +827,15 @@ def load_selections() -> dict[str, dict]:
     return {k: v for k, v in data.items() if isinstance(v, dict)}
 
 
+@_storage_write
 def _save_selection(app_id: str, preset: str, model: str, started: bool = False) -> None:
-    with _lock_sel:
-        data = load_selections()
-        cur = data.get(app_id, {})
-        cur.update(preset=preset, model=model)
-        if started:
-            cur["started"] = {"preset": preset, "model": model}
-        data[app_id] = cur
-        ensure_home()
-        SELECTION_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    data = load_selections()
+    selection = data.get(app_id, {})
+    selection.update(preset=preset, model=model)
+    if started:
+        selection["started"] = {"preset": preset, "model": model}
+    data[app_id] = selection
+    _write_json(SELECTION_FILE, data)
 
 
 def _visible_selection(app: dict, stored: dict) -> tuple[dict, dict]:
@@ -778,6 +900,7 @@ def with_model(command: list[str], arg: str, model_path: Path) -> list[str]:
     return out
 
 
+@_storage_write
 def start_app(app: dict, preset: str | None = None, model: str | None = None) -> dict:
     app_id = app["id"]
     if app.get("invalid"):
@@ -803,17 +926,18 @@ def start_app(app: dict, preset: str | None = None, model: str | None = None) ->
         _save_selection(app_id, preset or "", model or "", started=True)
         return {"ok": True}
 
-    with _lock:
-        if tracked_pid(app_id) or (app.get("port") and port_open(app["port"])):
-            return {"ok": True, "already": True}
-        _errors.pop(app_id, None)
-        flags = 0
-        stdout = stderr = None
+    if tracked_pid(app_id) or (app.get("port") and port_open(app["port"])):
+        return {"ok": True, "already": True}
+
+    _errors.pop(app_id, None)
+    flags = 0
+    with ExitStack() as resources:
+        log = None
         if kind == "server":
             ensure_home()
-            log = open(LOGS_DIR / f"{app_id}.log", "ab", buffering=0)
-            log.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} start: {subprocess.list2cmdline(command)}\n".encode("utf-8"))
-            stdout, stderr = log, subprocess.STDOUT
+            log = resources.enter_context((LOGS_DIR / f"{app_id}.log").open("ab", buffering=0))
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            log.write(f"\n===== {timestamp} start: {subprocess.list2cmdline(command)}\n".encode("utf-8"))
             if IS_WINDOWS:
                 flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
             env.setdefault("PYTHONUNBUFFERED", "1")
@@ -821,17 +945,29 @@ def start_app(app: dict, preset: str | None = None, model: str | None = None) ->
             flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
         try:
             proc = subprocess.Popen(
-                command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                stdout=stdout, stderr=stderr, creationflags=flags,
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=(subprocess.STDOUT if log else None),
+                creationflags=flags,
+                start_new_session=not IS_WINDOWS,
             )
-        except OSError as e:
-            _errors[app_id] = ("cannot_start", {"err": str(e)})
-            raise ValueError(t("cannot_start", err=e)) from e
-        _procs[app_id] = proc
-        state = load_state()
-        state[app_id] = proc.pid
+        except OSError as error:
+            _errors[app_id] = ("cannot_start", {"err": str(error)})
+            raise ValueError(t("cannot_start", err=error)) from error
+
+    state = load_state()
+    state[app_id] = proc.pid
+    try:
         save_state(state)
-        _save_selection(app_id, preset or "", model or "", started=True)
+    except OSError:
+        if proc.poll() is None:
+            proc.terminate()
+        raise
+    _procs[app_id] = proc
+    _save_selection(app_id, preset or "", model or "", started=True)
 
     if kind == "server":
         threading.Thread(target=_watch_server, args=(app, proc), daemon=True).start()
@@ -854,25 +990,36 @@ def _watch_server(app: dict, proc: subprocess.Popen) -> None:
         time.sleep(1)
 
 
+@_storage_write
 def stop_app(app: dict) -> dict:
     app_id = app["id"]
     pid = tracked_pid(app_id)
     if not pid:
         return {"ok": False, "error": t("not_ours")}
     if IS_WINDOWS:
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=NO_WINDOW)
+        result = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            creationflags=NO_WINDOW,
+        )
+        if result.returncode and pid_alive(pid):
+            raise ValueError(t("cannot_stop", err=result.stderr.strip()))
     else:
         import signal
         try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except OSError:
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
             pass
-    with _lock:
-        _procs.pop(app_id, None)
-        _errors.pop(app_id, None)
-        state = load_state()
-        state.pop(app_id, None)
-        save_state(state)
+    _procs.pop(app_id, None)
+    _errors.pop(app_id, None)
+    state = load_state()
+    state.pop(app_id, None)
+    save_state(state)
     return {"ok": True}
 
 
@@ -932,7 +1079,7 @@ def startup_command() -> str:
         return f'"{sys.executable}" --minimized'
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     exe = pythonw if pythonw.is_file() else Path(sys.executable)
-    return f'"{exe}" -I "{APP_DIR / "launcher.py"}" serve'
+    return f'"{exe}" -I "{APP_DIR / "launcher.py"}" serve --open'
 
 
 def startup_enabled() -> bool:
@@ -1124,8 +1271,8 @@ def _version_key(v: str) -> tuple:
     return tuple((0, int(p)) if p.isdigit() else (-1, p) for p in parts)
 
 
-def _github(url: str, max_bytes: int = 2 * 1024 * 1024) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "ai-launcher-updater", "Accept": "application/vnd.github+json"})
+def _github(url: str, max_bytes: int = 2 * 1024 * 1024, *, accept: str = "application/vnd.github+json") -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "ai-launcher-updater", "Accept": accept})
     with urllib.request.urlopen(req, timeout=15) as res:  # noqa: S310 — fixed https host
         data = res.read(max_bytes + 1)
     if len(data) > max_bytes:
@@ -1138,15 +1285,25 @@ def check_update(force: bool = False) -> dict:
     current = read_version()
     if not repo:
         return {"current": current, "error": t("no_repo")}
-    if not force and _update_cache.get("repo") == repo and time.time() - _update_cache.get("at", 0) < 3600:
-        return {**_update_cache["result"], "current": current}
+
+    if not isinstance(repo, str) or not REPO_RE.fullmatch(repo) or repo.split("/")[1] in (".", ".."):
+        return {"current": current, "error": t("bad_repo")}
+
+    cached = _update_cache.copy()
+    if not force and cached.get("repo") == repo and time.time() - cached.get("at", 0) < 3600:
+        result = dict(cached["result"])
+        latest = result["latest"]
+        result.update(current=current, available=bool(latest) and _version_key(latest) > _version_key(current))
+        return result
+
+    github_repository = f"https://api.github.com/repos/{repo}"
     try:
-        rel = json.loads(_github(f"https://api.github.com/repos/{repo}/releases/latest"))
+        release = json.loads(_github(f"{github_repository}/releases/latest"))
     except urllib.error.HTTPError as e:
         if e.code != 404:
             return {"current": current, "error": t("network", err=f"HTTP {e.code}")}
         try:
-            _github(f"https://api.github.com/repos/{repo}")
+            _github(github_repository)
             msg = t("no_release", repo=repo)
         except urllib.error.HTTPError as e2:
             msg = t("repo_not_found", repo=repo) if e2.code == 404 else t("network", err=f"HTTP {e2.code}")
@@ -1155,13 +1312,34 @@ def check_update(force: bool = False) -> dict:
         return {"current": current, "error": msg}
     except (urllib.error.URLError, OSError, UpdateError, json.JSONDecodeError) as e:
         return {"current": current, "error": t("network", err=getattr(e, "reason", e))}
-    latest = str(rel.get("tag_name") or "").lstrip("vV")
+
+    tag = release.get("tag_name") if isinstance(release, dict) else None
+    if not isinstance(tag, str) or not tag:
+        return {"current": current, "error": t("bad_release")}
+
+    latest = tag.lstrip("vV")
+    is_available = bool(latest) and _version_key(latest) > _version_key(current)
+    commit = None
+    if is_available:
+        tag_ref = urllib.parse.quote(f"tags/{tag}", safe="")
+        try:
+            response = _github(f"{github_repository}/commits/{tag_ref}", 256, accept="application/vnd.github.sha")
+            commit = response.decode("ascii").strip()
+        except (OSError, UpdateError, UnicodeError) as error:
+            return {"current": current, "error": t("network", err=getattr(error, "reason", error))}
+
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            return {"current": current, "error": t("bad_release")}
+
+    tag_url = urllib.parse.quote(tag, safe="")
     result = {
         "current": current,
         "latest": latest,
-        "available": bool(latest) and _version_key(latest) > _version_key(current),
-        "tag": rel.get("tag_name"),
-        "url": rel.get("html_url"),
+        "available": is_available,
+        "repo": repo,
+        "tag": tag,
+        "commit": commit,
+        "url": f"https://github.com/{repo}/releases/tag/{tag_url}",
         "checked_at": datetime.now().isoformat(timespec="seconds"),
         "method": "exe" if FROZEN else ("git" if (APP_DIR / ".git").exists() and shutil.which("git") else "zip"),
     }
@@ -1170,60 +1348,270 @@ def check_update(force: bool = False) -> dict:
 
 
 def _backup_install() -> Path:
-    dest = BACKUPS_DIR / f"{read_version()}-{datetime.now():%Y%m%d-%H%M%S-%f}"
-    shutil.copytree(APP_DIR, dest, ignore=shutil.ignore_patterns(".git", "__pycache__", "_ToDelete"))
-    return dest
+    """Preserve the current installation without copying update working files."""
+    backup_root = BACKUPS_DIR.resolve()
+    if backup_root == APP_DIR.resolve():
+        raise UpdateError(t("bad_archive"))
+
+    ignored_names = {".git", "__pycache__", "_todelete", "todelete", UPDATE_LOCK_NAME}
+
+    def sources_to_skip(directory: str, names: list[str]) -> list[str]:
+        return [
+            name for name in names
+            if name.casefold() in ignored_names or (Path(directory) / name).resolve() == backup_root
+        ]
+
+    destination = backup_root / f"{read_version()}-{datetime.now():%Y%m%d-%H%M%S-%f}"
+    shutil.copytree(APP_DIR, destination, ignore=sources_to_skip, symlinks=True)
+    return destination
 
 
-def apply_update() -> dict:
-    info = check_update(force=True)
-    if info.get("error"):
-        raise UpdateError(info["error"])
-    if not info.get("available"):
-        return {"ok": True, "updated": False, "message": t("up_to_date"), **info}
-    if info["method"] == "exe":
-        # A running exe cannot replace itself; send the user to the release page.
-        if info.get("url"):
-            webbrowser.open(info["url"])
-        return {"ok": True, "updated": False, "opened": info.get("url"), **info}
-    if info["method"] == "git":
-        backup = _backup_install()
-        r = subprocess.run(["git", "-C", str(APP_DIR), "pull", "--ff-only"], capture_output=True, text=True, creationflags=NO_WINDOW)
-        if r.returncode != 0:
-            raise UpdateError(t("git_failed", err=(r.stderr or r.stdout).strip()[:300]))
-    else:
-        repo = load_settings()["update_repo"]
-        data = _github(f"https://api.github.com/repos/{repo}/zipball/{urllib.parse.quote(info['tag'])}", UPDATE_MAX_BYTES)
-        try:
-            zf = zipfile.ZipFile(io.BytesIO(data))
-        except zipfile.BadZipFile as e:
-            raise UpdateError(t("bad_archive")) from e
-        names = [n for n in zf.namelist() if not n.endswith("/")]
-        roots = {n.split("/", 1)[0] for n in zf.namelist()}
-        if len(roots) != 1 or not names:
+def _git(*arguments: str) -> str:
+    """Run Git in the installation and surface a failed operation."""
+    result = subprocess.run(
+        ["git", "-C", str(APP_DIR), *arguments],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        creationflags=NO_WINDOW,
+    )
+    if result.returncode:
+        raise UpdateError(t("git_failed", err=(result.stderr or result.stdout).strip()[:300]))
+    return result.stdout.strip()
+
+
+def _apply_git_update(repo: str, commit: str, version: str) -> Path:
+    """Advance the checkout to the exact release commit, preserving local edits."""
+    root = APP_DIR.resolve()
+    git_root = root / ".git"
+    locations = _git("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
+    if git_root.resolve() != git_root or [Path(location).resolve() for location in locations.splitlines()] != [
+        git_root, git_root, root,
+    ]:
+        raise UpdateError(t("update_external_git_dir"))
+
+    if _git("status", "--porcelain", "--untracked-files=no"):
+        raise UpdateError(t("update_dirty_checkout"))
+
+    _git(
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        f"https://github.com/{repo}.git",
+        commit,
+    )
+    _git("merge-base", "--is-ancestor", "HEAD", commit)
+    if _git("show", f"{commit}:VERSION") != version:
+        raise UpdateError(t("update_version_mismatch"))
+
+    backup = _backup_install()
+    _git("merge", "--ff-only", commit)
+    return backup
+
+
+def _archive_path(root: Path, components: list[str]) -> Path:
+    """Validate a regular installation path before accessing it."""
+    if any(
+        not component or
+        component in (".", "..") or
+        component.casefold() == ".git" or
+        component.endswith((" ", ".")) or
+        re.search(r'[<>:"|?*\x00-\x1f\\]', component) or
+        PureWindowsPath(component).is_reserved()
+        for component in components
+    ):
+        raise UpdateError(t("bad_archive"))
+
+    if components[0].casefold() in ("todelete", "_todelete", UPDATE_LOCK_NAME):
+        raise UpdateError(t("bad_archive"))
+
+    relative = Path(*components)
+    target = root / relative
+    if target.resolve() != target or target.is_symlink() or (target.exists() and not target.is_file()):
+        raise UpdateError(t("bad_archive"))
+
+    registry = HOME.resolve()
+    if root in registry.parents and (target == registry or registry in target.parents):
+        raise UpdateError(t("bad_archive"))
+    if registry == root:
+        registry_paths = (
+            APPS_DIR, LOGS_DIR, REMOVED_DIR, HISTORY_DIR, BACKUPS_DIR, STATE_FILE, CATEGORIES_FILE,
+            SETTINGS_FILE, INFO_FILE, SELECTION_FILE, LAST_PRESET_FILE, root / ".storage.lock", root / "webview",
+        )
+        if any(target == path or path in target.parents for path in map(Path.resolve, registry_paths)):
             raise UpdateError(t("bad_archive"))
-        root = APP_DIR.resolve()
-        plan = []
-        for n in names:
-            rel = n.split("/", 1)[1] if "/" in n else ""
-            if not rel or rel.startswith(".git/"):
-                continue
-            target = (root / rel).resolve()
-            if root not in target.parents:
+
+    for parent in target.parents:
+        if parent == root:
+            break
+        if parent.exists() and not parent.is_dir():
+            raise UpdateError(t("bad_archive"))
+
+    return relative
+
+
+def _stage_update_archive(data: bytes, root: Path, staging: Path, version: str) -> list[Path]:
+    """Validate layout and extract all release files before changing the installation."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            members = archive.infolist()
+            if (
+                len(members) > UPDATE_MAX_MEMBERS or
+                sum(member.file_size for member in members) > UPDATE_MAX_EXPANDED_BYTES
+            ):
+                raise UpdateError(t("too_large"))
+
+            roots = {member.filename.split("/", 1)[0] for member in members}
+            if len(roots) != 1 or "" in roots:
                 raise UpdateError(t("bad_archive"))
-            plan.append((n, target))
-        backup = _backup_install()
-        for n, target in plan:
+
+            plan: dict[str, tuple[zipfile.ZipInfo, Path]] = {}
+            for member in members:
+                if member.is_dir():
+                    continue
+                components = member.filename.split("/")[1:]
+                if not components or stat.S_IFMT(member.external_attr >> 16) not in (0, stat.S_IFREG):
+                    raise UpdateError(t("bad_archive"))
+
+                relative = _archive_path(root, components)
+                key = relative.as_posix().casefold()
+                if key in plan:
+                    raise UpdateError(t("bad_archive"))
+                plan[key] = (member, relative)
+
+            paths = [relative for _, relative in plan.values()]
+            if not set(UPDATE_REQUIRED_FILES).issubset(relative.as_posix() for relative in paths):
+                raise UpdateError(t("bad_archive"))
+            if any(parent.as_posix().casefold() in plan for path in paths for parent in path.parents):
+                raise UpdateError(t("bad_archive"))
+
+            for member, relative in plan.values():
+                temporary = staging / relative
+                temporary.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, temporary.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                if not IS_WINDOWS:
+                    temporary.chmod(0o755 if member.external_attr >> 16 & stat.S_IXUSR else 0o644)
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as error:
+        raise UpdateError(t("bad_archive")) from error
+
+    if (staging / "VERSION").read_text(encoding="utf-8").strip() != version:
+        raise UpdateError(t("update_version_mismatch"))
+
+    # Publish the version marker last, after all of its files have been installed.
+    return sorted(paths, key=lambda path: path.as_posix() == "VERSION")
+
+
+def _apply_zip_update(repo: str, commit: str, version: str) -> Path:
+    """Apply an already checked archive and roll back completed file replacements on failure."""
+    root = APP_DIR.resolve()
+    review = root / "ToDelete"
+    if review.resolve() != review:
+        raise UpdateError(t("bad_archive"))
+
+    data = _github(f"https://api.github.com/repos/{repo}/zipball/{commit}", UPDATE_MAX_BYTES)
+    review.mkdir(exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix="update-", dir=review))
+    files = _stage_update_archive(data, root, staging, version)
+    backup = _backup_install()
+    applied: list[Path] = []
+    try:
+        for relative in files:
+            target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(zf.read(n))
-    _update_cache.clear()
-    return {"ok": True, "updated": True, "version": read_version(), "backup": str(backup), "restart_required": True}
+            _replace_file(staging / relative, target)
+            applied.append(relative)
+    except OSError:
+        recovery_errors: list[str] = []
+        for relative in reversed(applied):
+            original = backup / relative
+            staged = staging / relative
+            target = root / relative
+            try:
+                if original.is_file():
+                    shutil.copy2(original, staged)
+                    _replace_file(staged, target)
+                else:
+                    _replace_file(target, staged)
+            except OSError as error:
+                recovery_errors.append(str(error))
+        if recovery_errors:
+            raise UpdateError(t("update_rollback_failed", backup=backup, error=recovery_errors[0]))
+        raise
+
+    return backup
+
+
+def apply_update(expected: dict) -> dict:
+    """Apply only the release and commit the user checked in the settings page."""
+    with _file_lock(APP_DIR / UPDATE_LOCK_NAME):
+        info = check_update(force=True)
+        if info.get("error"):
+            raise UpdateError(info["error"])
+        if info.get("available") and any(expected.get(key) != info[key] for key in ("repo", "tag", "commit")):
+            raise UpdateError(t("update_changed"))
+        if not info.get("available"):
+            return {"ok": True, "updated": False, "message": t("up_to_date"), **info}
+        if info["method"] == "exe":
+            # A running exe cannot replace itself; send the user to the release page.
+            webbrowser.open(info["url"])
+            return {"ok": True, "updated": False, "opened": info["url"], **info}
+
+        if info["method"] == "git":
+            backup = _apply_git_update(info["repo"], info["commit"], info["latest"])
+        else:
+            backup = _apply_zip_update(info["repo"], info["commit"], info["latest"])
+
+        _update_cache.clear()
+        return {
+            "ok": True, "updated": True, "version": read_version(), "backup": str(backup), "restart_required": True,
+        }
 
 
 # ---------- HTTP ----------
 
+class LauncherServer(ThreadingHTTPServer):
+    """Own the loopback listener and its per-process API credential."""
+
+    # Windows uses the exclusive bind option instead of address reuse.
+    allow_reuse_address = not IS_WINDOWS
+
+    # A second live listener must never share the launcher port.
+    allow_reuse_port = False
+
+    def __init__(self, port: int) -> None:
+        # Each listener has its own credential, including when ports are reused.
+        self._session_token = secrets.token_urlsafe(32)
+        super().__init__(("127.0.0.1", port), Handler)
+
+    def server_bind(self) -> None:
+        """Claim the port exclusively on Windows before starting the UI."""
+        if IS_WINDOWS:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+
+        super().server_bind()
+
+    def session_url(self) -> str:
+        """Put the credential in a fragment so it stays out of HTTP request URLs."""
+        return f"http://127.0.0.1:{self.server_port}/#session={self._session_token}"
+
+    def is_session_token_valid(self, token: str) -> bool:
+        """Compare the browser's credential without a secret-dependent early exit."""
+        return len(token) == len(self._session_token) and token.isascii() and hmac.compare_digest(
+            token,
+            self._session_token,
+        )
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "AILauncher"
+
+    # Bound idle reads from clients that send only part of a request.
+    timeout = REQUEST_TIMEOUT_SECONDS
+
+    # All requests handled here come from the launcher-owned listener.
+    server: LauncherServer
 
     def log_message(self, fmt, *args):  # quiet
         pass
@@ -1233,6 +1621,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
 
     def _host_ok(self) -> bool:
@@ -1258,21 +1647,54 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        if not length:
+        """Read a bounded JSON object with unambiguous HTTP framing."""
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") is not None or len(lengths) > 1:
+            raise ValueError(t("bad_content_length"))
+
+        if not lengths:
             return {}
-        if length > 64 * 1024:
-            raise ValueError("payload too large")
-        data = json.loads(self.rfile.read(length).decode("utf-8"))
+
+        if not re.fullmatch(r"[0-9]+", lengths[0]):
+            raise ValueError(t("bad_content_length"))
+
+        digits = lengths[0].lstrip("0")
+        if not digits:
+            return {}
+
+        if len(digits) > len(str(MAX_REQUEST_BODY_BYTES)):
+            raise ValueError(t("request_too_large"))
+
+        length = int(digits)
+        if length > MAX_REQUEST_BODY_BYTES:
+            raise ValueError(t("request_too_large"))
+
+        try:
+            raw_body = self.rfile.read(length)
+        except TimeoutError as error:
+            raise ValueError(t("request_timeout")) from error
+
+        if len(raw_body) != length:
+            raise ValueError(t("request_incomplete"))
+
+        data = json.loads(raw_body.decode("utf-8"))
         if not isinstance(data, dict):
-            raise ValueError("object expected")
+            raise ValueError(t("request_object_expected"))
         return data
 
-    def do_GET(self):
+    def do_GET(self) -> None:
+        """Serve the static UI and require a valid session for API reads."""
         if not self._host_ok():
             return self.send_error(HTTPStatus.FORBIDDEN)
-        self._set_lang()
+
         path = urllib.parse.urlparse(self.path).path
+        if path != "/api" and not path.startswith("/api/"):
+            return self._static(path)
+
+        if not self._origin_ok() or not self._has_api_session():
+            return self.send_error(HTTPStatus.FORBIDDEN)
+
+        self._set_lang()
         if path == "/api/apps":
             apps = load_apps()
             listening = open_ports({a["port"] for a in apps if isinstance(a.get("port"), int) and not a.get("invalid")})
@@ -1283,6 +1705,8 @@ class Handler(BaseHTTPRequestHandler):
             active = [a for a in apps if a["status"]["state"] in ("running", "starting")]
             for app_id, gb in gpu_usage_by_app(active).items():
                 next(a for a in apps if a["id"] == app_id)["status"]["vram_used_gb"] = gb
+            for app in apps:
+                app.pop("env", None)
             return self._json({"categories": load_categories(), "apps": apps})
         if path == "/api/gpu":
             return self._json(gpu_info())
@@ -1313,11 +1737,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": str(e)}, HTTPStatus.NOT_FOUND)
             except ValueError as e:
                 return self._json({"ok": False, "error": str(e)}, HTTPStatus.BAD_REQUEST)
-        return self._static(path)
+        return self.send_error(HTTPStatus.NOT_FOUND)
 
-    def _choice(self, app: dict) -> tuple[str, str]:
+    def _choice(self, app: dict, body: dict) -> tuple[str, str]:
         """Validated (preset, model) from the request body; "" means the default."""
-        body = self._body()
         preset, model = body.get("preset") or "", body.get("model") or ""
         if not isinstance(preset, str):
             raise ValueError(t("no_preset", name=preset))
@@ -1333,37 +1756,50 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not origin:
             return True
-        parsed = urllib.parse.urlparse(origin)
         try:
+            parsed = urllib.parse.urlparse(origin)
             port = parsed.port
         except ValueError:
             return False
         return (parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
                 and port == self.server.server_address[1])
 
-    def do_POST(self):
-        if not self._host_ok() or not self._origin_ok() or self.headers.get("X-AI-Launcher") != "1":
+    def _has_api_session(self) -> bool:
+        """Accept the session credential only in its dedicated request header."""
+        tokens = self.headers.get_all("X-AI-Launcher-Session", [])
+        return len(tokens) == 1 and self.server.is_session_token_valid(tokens[0])
+
+    def do_POST(self) -> None:
+        """Authenticate and read the request before dispatching any write."""
+        if (
+            not self._host_ok() or
+            not self._origin_ok() or
+            self.headers.get("X-AI-Launcher") != "1" or
+            not self._has_api_session()
+        ):
             return self.send_error(HTTPStatus.FORBIDDEN)
+
         self._set_lang()
         path = urllib.parse.urlparse(self.path).path
         try:
+            body = self._body()
             if path == "/api/settings":
-                s = save_settings(self._body())
+                s = save_settings(body)
                 self._set_lang()
                 return self._json({"ok": True, "settings": s})
             if path == "/api/update":
-                return self._json(apply_update())
+                return self._json(apply_update(body))
             if path == "/api/startup":
-                enabled = self._body().get("enabled")
+                enabled = body.get("enabled")
                 if not isinstance(enabled, bool):
                     raise ValueError(t("bad_settings", key="enabled"))
                 return self._json({"ok": True, "enabled": set_startup(enabled)})
             if path == "/api/apps":
-                return self._json({"ok": True, "entry": create_entry(self._body())})
+                return self._json({"ok": True, "entry": create_entry(body)})
             m = re.fullmatch(r"/api/apps/([^/]+)/(save|remove)", path)
             if m:
                 if m.group(2) == "save":
-                    return self._json({"ok": True, "entry": update_entry(m.group(1), self._body())})
+                    return self._json({"ok": True, "entry": update_entry(m.group(1), body)})
                 return self._json({"ok": True, "moved_to": str(remove_entry(m.group(1)))})
         except LookupError as e:
             return self._json({"ok": False, "error": str(e)}, HTTPStatus.NOT_FOUND)
@@ -1375,31 +1811,35 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/apps/([^/]+)/(start|stop|open|folder|select)", path)
         if not m:
             return self.send_error(HTTPStatus.NOT_FOUND)
-        app = get_app(m.group(1))
+        try:
+            return self._app_action(m.group(1), m.group(2), body)
+        except (ValueError, OSError) as e:
+            return self._json({"ok": False, "error": str(e)}, HTTPStatus.BAD_REQUEST)
+
+    @_storage_write
+    def _app_action(self, app_id: str, action: str, body: dict) -> None:
+        """Resolve the registration under the same lock as the ensuing action."""
+        app = get_app(app_id)
         if not app:
             return self._json({"ok": False, "error": t("not_registered")}, HTTPStatus.NOT_FOUND)
-        action = m.group(2)
         if action in ("open", "folder") and app.get("invalid"):
             return self._json({"ok": False, "error": t("invalid_entry_detail", detail=" / ".join(app["invalid"]))},
                               HTTPStatus.BAD_REQUEST)
-        try:
-            if action == "start":
-                preset, model = self._choice(app)
-                return self._json(start_app(app, preset or None, model or None))
-            if action == "select":
-                preset, model = self._choice(app)
-                _save_selection(app["id"], preset, model)
-                return self._json({"ok": True})
-            if action == "stop":
-                return self._json(stop_app(app))
-            if action == "open" and app.get("url"):
-                webbrowser.open(app["url"])
-                return self._json({"ok": True})
-            if action == "folder":
-                open_path(app["cwd"])
-                return self._json({"ok": True})
-        except (ValueError, OSError) as e:
-            return self._json({"ok": False, "error": str(e)}, HTTPStatus.BAD_REQUEST)
+        if action == "start":
+            preset, model = self._choice(app, body)
+            return self._json(start_app(app, preset or None, model or None))
+        if action == "select":
+            preset, model = self._choice(app, body)
+            _save_selection(app["id"], preset, model)
+            return self._json({"ok": True})
+        if action == "stop":
+            return self._json(stop_app(app))
+        if action == "open" and app.get("url"):
+            webbrowser.open(app["url"])
+            return self._json({"ok": True})
+        if action == "folder":
+            open_path(app["cwd"])
+            return self._json({"ok": True})
         return self._json({"ok": False}, HTTPStatus.BAD_REQUEST)
 
     def _static(self, path: str):
@@ -1419,32 +1859,43 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+@_storage_write
 def write_info(port: int) -> None:
     info = {"install_dir": str(APP_DIR), "port": port, "version": read_version()}
     if FROZEN:
         info["exe"] = sys.executable
     else:
         info["cli"] = str(APP_DIR / "launcher.py")
-    INFO_FILE.write_text(json.dumps(info, indent=2), encoding="utf-8")
+    _write_json(INFO_FILE, info)
 
 
-def make_server(port: int) -> ThreadingHTTPServer:
+def make_server(port: int) -> LauncherServer:
+    """Bind a private listener and publish the CLI and port metadata."""
     ensure_home()
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    write_info(port)
-    return httpd
+    server = LauncherServer(port)
+    try:
+        write_info(server.server_port)
+    except OSError:
+        server.server_close()
+        raise
+    return server
 
 
 def serve(port: int, open_browser: bool) -> None:
-    httpd = make_server(port)
-    url = f"http://127.0.0.1:{port}/"
-    print(f"AI Launcher {read_version()}: {url}  (registry: {APPS_DIR})", flush=True)
-    if open_browser:
-        webbrowser.open(url)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    """Start the launcher and give its user an authenticated browser URL."""
+    with make_server(port) as server:
+        address = f"http://127.0.0.1:{server.server_port}/"
+        print(f"AI Launcher {read_version()}: {address}  (registry: {APPS_DIR})", flush=True)
+        # Existing Windows sign-in entries may already use pythonw without --open.
+        if open_browser or sys.stdout is None:
+            webbrowser.open_new_tab(server.session_url())
+        else:
+            print(t("private_url", url=server.session_url()), flush=True)
+
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 # ---------- CLI ----------
@@ -1456,19 +1907,21 @@ def cmd_add(args) -> int:
     if errs:
         print("NG\n- " + "\n- ".join(errs), file=sys.stderr)
         return 1
-    ensure_home()
-    dest = APPS_DIR / f"{entry['id']}.json"
-    if dest.exists() and not args.replace:
-        print("NG\n- " + t("cli_exists", id=entry["id"]), file=sys.stderr)
-        return 1
-    if dest.exists():
-        HISTORY_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(dest, HISTORY_DIR / f"{entry['id']}-{datetime.now():%Y%m%d-%H%M%S-%f}.json")
-    dest.write_text(json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with _storage_lock():
+        ensure_home()
+        dest = entry_path(entry["id"])
+        if dest.exists() and not args.replace:
+            print("NG\n- " + t("cli_exists", id=entry["id"]), file=sys.stderr)
+            return 1
+        if dest.exists():
+            HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dest, HISTORY_DIR / f"{entry['id']}-{datetime.now():%Y%m%d-%H%M%S-%f}.json")
+        _write_entry(entry)
     print(f"OK {dest}")
     return 0
 
 
+@_storage_write
 def cmd_remove(args) -> int:
     if not ID_RE.match(args.id):
         print("NG " + t("bad_id"), file=sys.stderr)

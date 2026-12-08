@@ -5,35 +5,33 @@ Build with build.ps1 (PyInstaller). Run from source with:
 """
 from __future__ import annotations
 
-import json
-import socket
+import errno
 import sys
 import threading
-import urllib.request
+from typing import Final
 
 import webview
 
 import launcher
 
-PORT_RANGE = range(launcher.DEFAULT_PORT, launcher.DEFAULT_PORT + 10)
+PORT_RANGE: Final = range(launcher.DEFAULT_PORT, launcher.DEFAULT_PORT + 10)
 
 
-def existing_launcher(port: int) -> bool:
-    """True if an AI Launcher already answers on this port."""
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/settings", timeout=0.5) as res:  # noqa: S310 — localhost
-            return "version" in json.loads(res.read())
-    except (OSError, ValueError):
-        return False
-
-
-def port_free(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+def _start_server() -> launcher.LauncherServer:
+    """Bind before showing a window with a native bridge."""
+    for port in PORT_RANGE:
         try:
-            s.bind(("127.0.0.1", port))
-            return True
-        except OSError:
-            return False
+            server = launcher.make_server(port)
+        except OSError as error:
+            # Windows may report access denied when an exclusive socket owns the port.
+            if error.errno != errno.EADDRINUSE and getattr(error, "winerror", None) != 10013:
+                raise
+            continue
+
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    raise SystemExit(launcher.t("no_free_port"))
 
 
 class Api:
@@ -51,38 +49,28 @@ class Api:
 
 
 def main() -> None:
+    """Open the desktop window against the launcher server it owns."""
     minimized = "--minimized" in sys.argv[1:]
-    httpd = None
-    port = None
-    for p in PORT_RANGE:
-        if existing_launcher(p):
-            port = p  # attach a window to the running launcher
-            break
-        if port_free(p):
-            httpd = launcher.make_server(p)
-            threading.Thread(target=httpd.serve_forever, daemon=True).start()
-            port = p
-            break
-    if port is None:
-        raise SystemExit("No free port for AI Launcher")
-
     settings = launcher.load_settings()
-    dark = settings["theme"] == "dark" or (settings["theme"] == "system" and _system_dark())
+    is_dark = settings["theme"] == "dark" or (settings["theme"] == "system" and _system_dark())
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-    webview.create_window(
-        "AI Launcher", f"http://127.0.0.1:{port}/",
-        width=1280, height=800, min_size=(720, 480),
-        background_color="#0c0d0f" if dark else "#e9ebee",
-        js_api=Api(),
-        minimized=minimized,
-    )
     storage = launcher.HOME / "webview"
     storage.mkdir(parents=True, exist_ok=True)
-    try:
-        webview.start(private_mode=False, storage_path=str(storage))
-    finally:
-        if httpd is not None:
-            httpd.shutdown()
+    with _start_server() as server:
+        try:
+            webview.create_window(
+                "AI Launcher",
+                server.session_url(),
+                width=1280,
+                height=800,
+                min_size=(720, 480),
+                background_color=("#0c0d0f" if is_dark else "#e9ebee"),
+                js_api=Api(),
+                minimized=minimized,
+            )
+            webview.start(private_mode=False, storage_path=str(storage))
+        finally:
+            server.shutdown()
 
 
 def _system_dark() -> bool:

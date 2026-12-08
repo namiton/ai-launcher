@@ -16,6 +16,7 @@ const STR = {
     refresh: "再読み込み", search: "検索", close: "閉じる", noLog: "ログなし",
     noMatch: "「{q}」に一致するツールなし", noRunning: "実行中のツールなし", noTools: "登録されたツールなし",
     offline: "ランチャーに接続できません: {e}",
+    sessionRequired: "ランチャーを起動したときに開くタブか、ターミナルに表示された今回の URL を使ってください。",
     vramTitle: "GPU メモリが足りない可能性があります",
     vramText: "{name} は約 {need} GB を使います。空きは {free} GB です。",
     vramAbout: "（約 {gb} GB）",
@@ -52,6 +53,7 @@ const STR = {
     refresh: "Refresh", search: "Search", close: "Close", noLog: "No log",
     noMatch: "No tools match “{q}”", noRunning: "No tools running", noTools: "No tools registered",
     offline: "Cannot reach the launcher: {e}",
+    sessionRequired: "Use the tab opened when you started the launcher, or the URL printed in the terminal for this run.",
     vramTitle: "GPU memory may run out",
     vramText: "{name} uses about {need} GB. {free} GB is free.",
     vramAbout: " (about {gb} GB)",
@@ -101,6 +103,23 @@ let lastSig = "";
 function localGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function localSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
+const SESSION_FRAGMENT = /^#session=([A-Za-z0-9_-]{43})$/;
+function readSessionToken() {
+  const fragment = SESSION_FRAGMENT.exec(location.hash);
+  if (fragment) {
+    // Keep reloads working in this tab and remove the credential from its URL.
+    try { sessionStorage.setItem("launcher-session", fragment[1]); } catch {}
+    history.replaceState(null, "", location.pathname + location.search);
+    return fragment[1];
+  }
+  try { return sessionStorage.getItem("launcher-session") || ""; } catch { return ""; }
+}
+const sessionToken = readSessionToken();
+window.addEventListener("hashchange", () => {
+  // Pasting a fresh launch URL into this tab can be a same-document navigation.
+  if (SESSION_FRAGMENT.test(location.hash)) location.reload();
+});
+
 function lang() {
   if (settings.language === "ja" || settings.language === "en") return settings.language;
   return (navigator.language || "").toLowerCase().startsWith("ja") ? "ja" : "en";
@@ -111,9 +130,11 @@ function s(key, vars = {}) {
 }
 
 async function api(path, method = "GET", body) {
-  const headers = method === "POST" ? { "X-AI-Launcher": "1" } : {};
+  const headers = { "X-AI-Launcher-Session": sessionToken };
+  if (method === "POST") headers["X-AI-Launcher"] = "1";
   if (body) headers["Content-Type"] = "application/json";
-  const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const res = await fetch(path, { method, headers, redirect: "error", body: body ? JSON.stringify(body) : undefined });
+  if (res.status === 403) throw new Error(s("sessionRequired"));
   const json = await res.json().catch(() => ({}));
   if (!res.ok || json.ok === false) throw new Error(json.error || `HTTP ${res.status}`);
   return json;
@@ -486,11 +507,13 @@ async function checkUpdate(force = false) {
 }
 
 async function applyUpdate() {
+  if (!update?.commit) return;
+  const { repo, tag, commit } = update;
   updateBusy = "updating"; render();
   try {
-    const res = await api("/api/update", "POST");
+    const res = await api("/api/update", "POST", { repo, tag, commit });
     if (!res.opened) update = res;  // exe build: the release page opened in the browser; keep the status
-  } catch (e) { update = { ...(update || {}), error: e.message }; }
+  } catch (e) { update = { error: e.message }; }
   updateBusy = ""; render();
 }
 
@@ -909,6 +932,7 @@ $("refresh").addEventListener("click", (e) => {
     loadIcons, api("/api/settings").catch(() => null), api("/api/apps").catch(() => null),
   ]);
   if (conf) { settings = conf.settings; version = conf.version; systemLang = conf.system_language; startup = conf.startup || startup; }
+  if (!conf && !apps) current = "all";
   applyTheme();
   applyStaticText();
   $("refresh").append(icon("refresh"));

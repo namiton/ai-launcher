@@ -24,7 +24,7 @@ Set-Location ai-launcher
 py -3 -I launcher.py serve --open
 ```
 
-This opens `http://127.0.0.1:47800` in your browser. On Windows, double-clicking `start.bat` does the same. On macOS / Linux, run `python3 -I launcher.py serve --open`.
+This opens an authenticated tab in your browser. On Windows, double-clicking `start.bat` does the same. On macOS / Linux, run `python3 -I launcher.py serve --open`. If you omit `--open`, open the private URL printed in the terminal for this run. Keep that URL private.
 
 ### Desktop app (Windows)
 
@@ -70,6 +70,8 @@ Open **Settings** at the bottom left.
 - Color theme: Light / Dark / Use system setting
 - Start at sign-in (Windows)
 - Updates: set the source to `namiton/ai-launcher` and the launcher checks for new releases. Press **Update** to install one.
+  - Source installations apply the commit for the release shown in Settings. Check again if the update source, tag, or commit has changed.
+  - Git installations need their Git metadata inside the install folder and a clean set of tracked files. ZIP installations validate the extracted files before applying them. A copy of the previous installation is saved in `backups/` in the launcher data folder.
 
 ## Where data is stored
 
@@ -77,9 +79,9 @@ Registered tools, settings and logs are kept in `~/.ai-launcher/` (`%USERPROFILE
 
 ## Security
 
-- The launcher listens on 127.0.0.1 only. It is not meant for setups where less trusted parties can reach 127.0.0.1, such as other users on the same PC, WSL or containers.
-- Only registered commands can be started. Inline commands (such as `cmd /c` with a command written directly) and commands that delete files or change the system cannot be registered. See [docs/registering.md](docs/registering.md) for the list.
-- The contents of registered scripts are not checked. Register only tools you trust.
+- The launcher listens on `127.0.0.1` only. API reads and writes require a credential issued for the current run. After a restart, use the newly opened tab or the new URL printed in the terminal.
+- The desktop window uses the server it starts itself.
+- Command checks help catch some unsafe registrations. Registered tools run with your user permissions, so register only tools you trust. See [docs/registering.md](docs/registering.md) for what is checked.
 
 ## License
 
